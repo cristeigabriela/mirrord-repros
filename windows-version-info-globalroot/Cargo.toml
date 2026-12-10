@@ -1,0 +1,9 @@
+[package]
+name = "windows-version-info-globalroot"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+# The same crate and version mirrord's Windows code uses for these APIs.
+winapi = { version = "0.3.9", features = ["errhandlingapi", "libloaderapi", "minwindef", "processthreadsapi", "psapi", "winver"] }
