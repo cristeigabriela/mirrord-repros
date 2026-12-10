@@ -1,0 +1,7 @@
+# Run output: crash records, minidumps, session zips and full layer logs. Never commit these.
+/runs/
+*.exe
+*.pdb
+*.dmp
+*.zip
+/dump-access/target/
