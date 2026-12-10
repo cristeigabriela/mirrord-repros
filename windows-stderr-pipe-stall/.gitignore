@@ -1,0 +1,5 @@
+# run.py's default output folder: layer logs, crash reports and child output, with local paths.
+cases/
+# Downloaded mirrord binaries are never committed.
+*.exe
+*.dll
