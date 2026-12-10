@@ -14,6 +14,7 @@ import json
 import re
 import subprocess
 import sys
+import threading
 from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime
@@ -50,8 +51,17 @@ NO_PROXY_ADDRESS = "127.0.0.1:1"
 STALL_THRESHOLD_MS = 10_000
 # The layer's first log line, written from `DllMain`, long before the layer reports ready.
 PRE_READY_EVENT = "layer loading"
+# What the layer logs when `MIRRORD_LAYER_WAIT_FOR_DEBUGGER` names its process, before it waits.
+DEBUGGER_WAIT_EVENT = "waiting for debugger"
+# How long the kill-before-ready case gives a waiting child's layer to create its log file.
+LOG_FILE_TIMEOUT_SECONDS = 20
+# How long it waits for PowerShell to appear in the job.
+CHILD_APPEARS_TIMEOUT_SECONDS = 60
 PARENT_LINE = re.compile(r"parent: run=(\d+) pid=(\d+) popen_ms=(\d+) .*stderr_bytes=(\d+)")
 LOG_TIMESTAMP = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d+")
+# A layer line the CLI shows for a hooked process: its time, then `<process>[<pid>]`. Formatted with
+# the pid; no release prints these.
+RELAYED_LINE = r"^\d{{4}}-\d\d-\d\dT\S+ [A-Za-z0-9_-]+\[{pid}\] "
 VERSION = re.compile(r"\b(\d+\.\d+\.\d+)\b")
 # Only what Windows processes need; no product settings, tokens or proxies from this shell.
 OS_ENVIRONMENT_KEYS = ("SYSTEMROOT", "WINDIR", "PATH", "USERPROFILE", "LOCALAPPDATA", "COMSPEC")
@@ -128,11 +138,12 @@ def wait_for_job(job):
     print(f"  still running {LEFTOVER_TIMEOUT_SECONDS} s after the root exited, ended by the job: {left}")
 
 
-def launch_isolated(command, environment, console_log, timeout_ms):
+def launch_isolated(command, environment, console_log, timeout_ms, while_running=None):
     """Run `command` where it can never take focus, and end its whole tree afterward.
 
     A desktop that is never switched to can't show a window to the user, so nothing steals focus.
     The job holds every descendant (mirrord's monitor too) and kills them all when it closes.
+    `while_running`, when given, is called with the job once the root runs, before the wait.
     """
     executable = command[0]
     desktop_name = f"mirrord-stderr-stall-{uuid4()}"
@@ -189,6 +200,8 @@ def launch_isolated(command, environment, console_log, timeout_ms):
             win32process.TerminateProcess(process, ExitCode.FAILURE)
             raise
         win32process.ResumeThread(thread)
+        if while_running:
+            while_running(job)
         if win32event.WaitForSingleObject(process, timeout_ms) != win32event.WAIT_OBJECT_0:
             raise IsolatedLaunchError(executable, pid, "timed out")
         exit_code = win32process.GetExitCodeProcess(process)
@@ -214,12 +227,12 @@ def mirrord_version(binary, output_dir):
     return match.group(1)
 
 
-def run_parent(command_prefix, environment, case_dir, label, runs):
+def run_parent(command_prefix, environment, case_dir, label, runs, while_running=None):
     """Run parent.py (under `command_prefix`), and return what each PowerShell child wrote."""
     console = case_dir / "console.txt"
     command = [*command_prefix, PARENT_SCRIPT, "--runs", str(runs), "--output-dir", case_dir]
     timeout_ms = ROOT_TIMEOUT_BASE_MS + runs * ROOT_TIMEOUT_PER_RUN_MS
-    exit_code = launch_isolated(command, environment, console, timeout_ms)
+    exit_code = launch_isolated(command, environment, console, timeout_ms, while_running)
 
     children = []
     for line in console.read_text(encoding="utf-8", errors="replace").splitlines():
@@ -252,21 +265,32 @@ def setup_gap(log_file):
     return (marks["DetourGuard initialized"] - marks["layer configuration"]).total_seconds()
 
 
-def own_log_holds_pre_ready_event(case_dir, pid):
-    """Whether the layer log file that belongs to `pid` holds the layer's first `DllMain` line.
+def own_log_text(log_dir, pid):
+    """The text of the layer log file that belongs to `pid`, or None when there is none.
 
     Searched recursively, and matched by the pid in the name or in the text, so a build that
     names or nests its log files differently is still checked.
     """
     pid_in_name = re.compile(rf"pid{pid}(?!\d)")
     pid_in_text = re.compile(rf"\bpid={pid}(?!\d)")
-    for log_file in case_dir.rglob("mirrord-layer_*"):
+    for log_file in log_dir.rglob("mirrord-layer_*"):
         if not log_file.is_file():
             continue
         text = log_file.read_text(encoding="utf-8", errors="replace")
         if pid_in_name.search(log_file.name) or pid_in_text.search(text):
-            return PRE_READY_EVENT in text
-    return False
+            return text
+    return None
+
+
+def own_log_holds_pre_ready_event(log_dir, pid):
+    """Whether the layer log file that belongs to `pid` holds the layer's first `DllMain` line."""
+    return PRE_READY_EVENT in (own_log_text(log_dir, pid) or "")
+
+
+def relayed_lines(console, pid):
+    """How many layer lines of `pid` the CLI showed in its output, `console.txt`."""
+    pattern = re.compile(RELAYED_LINE.format(pid=pid), re.MULTILINE)
+    return len(pattern.findall(console.read_text(encoding="utf-8", errors="replace")))
 
 
 def outcome(passed):
@@ -277,20 +301,9 @@ def run_case(binary, version, log_value, runs, python, baseline, output_dir):
     log_label = log_value or "unset"
     safe_label = re.sub(r"[^A-Za-z0-9]+", "_", log_label)
     case_dir = Path(mkdtemp(prefix=f"{version}-log-{safe_label}-", dir=output_dir))
-    config = case_dir / "config.json"
-    # No operator and no telemetry: the run must not reach anything outside this machine.
-    config.write_text(json.dumps({"operator": False, "telemetry": False}), encoding="utf-8")
-    environment = os_environment(case_dir) | {
-        "MIRRORD_TEST_INTPROXY_ADDR": NO_PROXY_ADDRESS,
-        # The layer installs its sinks and hooks as usual but never connects to a proxy.
-        "MIRRORD_LAYER_TRACE_ONLY": "true",
-        "MIRRORD_CHECK_VERSION": "false",
-        "MIRRORD_PROGRESS_MODE": "off",
-        # Layer log files go next to the case's other output.
-        "MIRRORD_LAYER_LOG_PATH": str(case_dir),
-    }
-    if log_value:
-        environment["MIRRORD_LOG"] = log_value
+    config = write_config(case_dir)
+    # Layer log files go next to the case's other output.
+    environment = mirrord_environment(case_dir, case_dir, log_value)
     print(f"{version} MIRRORD_LOG={log_label}: output in {case_dir}", flush=True)
     children, exit_code = run_parent(
         [binary, "exec", "-f", config, "--", python], environment, case_dir, log_label, runs,
@@ -320,8 +333,124 @@ def run_case(binary, version, log_value, runs, python, baseline, output_dir):
         f"app output identical to no mirrord ({runs - differing}/{runs})": outcome(differing == 0),
         f"pre-ready event in own log file ({with_event}/{runs})": outcome(with_event == runs),
     }
-    print("  checks: " + "; ".join(f"{name}: {result.value}" for name, result in checks.items()))
+    # With MIRRORD_LOG set, the user asked to see the layer's lines: mirrord shows them itself,
+    # tagged with the child's pid, since they no longer reach the child's stderr.
+    if log_value:
+        relayed = sum(relayed_lines(case_dir / "console.txt", child.pid) > 0 for child in children)
+        checks[f"layer lines shown by mirrord ({relayed}/{runs})"] = outcome(relayed == runs)
+    print_checks(checks)
     return all(result is Outcome.PASS for result in checks.values())
+
+
+def print_checks(checks):
+    print("  checks: " + "; ".join(f"{name}: {result.value}" for name, result in checks.items()))
+
+
+def mirrord_environment(case_dir, log_dir, log_value):
+    """The environment `mirrord exec` runs with: no cluster, nothing from this shell."""
+    environment = os_environment(case_dir) | {
+        "MIRRORD_TEST_INTPROXY_ADDR": NO_PROXY_ADDRESS,
+        # The layer installs its sinks and hooks as usual but never connects to a proxy.
+        "MIRRORD_LAYER_TRACE_ONLY": "true",
+        "MIRRORD_CHECK_VERSION": "false",
+        "MIRRORD_PROGRESS_MODE": "off",
+        "MIRRORD_LAYER_LOG_PATH": str(log_dir),
+    }
+    if log_value:
+        environment["MIRRORD_LOG"] = log_value
+    return environment
+
+
+def write_config(case_dir):
+    config = case_dir / "config.json"
+    # No operator and no telemetry: the run must not reach anything outside this machine.
+    config.write_text(json.dumps({"operator": False, "telemetry": False}), encoding="utf-8")
+    return config
+
+
+def run_shared_folder_case(binary, version, runs, python, output_dir):
+    """Two sessions at once, with one `MIRRORD_LAYER_LOG_PATH`: each shows only its own lines."""
+    log_value = "mirrord=trace"
+    shared = Path(mkdtemp(prefix=f"{version}-shared-logs-", dir=output_dir))
+    sessions = [Path(mkdtemp(prefix=f"{version}-shared-{name}-", dir=output_dir)) for name in "ab"]
+    print(f"{version} two sessions, one log folder: logs in {shared}", flush=True)
+
+    results = {}
+
+    def run_session(case_dir):
+        environment = mirrord_environment(case_dir, shared, log_value)
+        command = [binary, "exec", "-f", write_config(case_dir), "--", python]
+        results[case_dir] = run_parent(command, environment, case_dir, case_dir.name, runs)
+
+    threads = [threading.Thread(target=run_session, args=(case_dir,)) for case_dir in sessions]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    if len(results) != len(sessions):
+        raise IncompleteRunError("two sessions, one log folder", len(results), len(sessions))
+
+    checks = {}
+    for case_dir, other_dir in zip(sessions, reversed(sessions)):
+        own_children, _ = results[case_dir]
+        other_children, _ = results[other_dir]
+        console = case_dir / "console.txt"
+        own = sum(relayed_lines(console, child.pid) > 0 for child in own_children)
+        foreign = sum(relayed_lines(console, child.pid) for child in other_children)
+        label = case_dir.name.split("-")[-2]
+        checks[f"session {label} shows its own children ({own}/{runs})"] = outcome(own == runs)
+        checks[f"session {label} shows the other's lines ({foreign})"] = outcome(foreign == 0)
+    print_checks(checks)
+    return all(result is Outcome.PASS for result in checks.values())
+
+
+def run_kill_before_ready_case(binary, version, python, output_dir):
+    """A child killed while its layer waits, before it is ready, keeps what it logged so far.
+
+    `MIRRORD_LAYER_WAIT_FOR_DEBUGGER=powershell` holds PowerShell's layer in its startup, before
+    it reports ready, for as long as no debugger attaches. That is the window to kill it in.
+    """
+    case_dir = Path(mkdtemp(prefix=f"{version}-kill-before-ready-", dir=output_dir))
+    environment = mirrord_environment(case_dir, case_dir, None) | {
+        "MIRRORD_LAYER_WAIT_FOR_DEBUGGER": "powershell",
+    }
+    print(f"{version} kill before ready: output in {case_dir}", flush=True)
+    killed = {}
+
+    def kill_the_waiting_child(job):
+        deadline = monotonic() + CHILD_APPEARS_TIMEOUT_SECONDS
+        while monotonic() < deadline and "pid" not in killed:
+            for pid in win32job.QueryInformationJobObject(job, win32job.JobObjectBasicProcessIdList):
+                if image_name(pid).lower() == "powershell.exe":
+                    killed["pid"] = pid
+            sleep(JOB_POLL_INTERVAL_SECONDS)
+        if "pid" not in killed:
+            return
+        # Give its layer the time to create its log; a build that opens it only after the wait
+        # never does.
+        log_deadline = monotonic() + LOG_FILE_TIMEOUT_SECONDS
+        while monotonic() < log_deadline and DEBUGGER_WAIT_EVENT not in (
+            own_log_text(case_dir, killed["pid"]) or ""
+        ):
+            sleep(JOB_POLL_INTERVAL_SECONDS)
+        # A process this script's job started.
+        child = win32api.OpenProcess(win32con.PROCESS_TERMINATE, False, killed["pid"])
+        try:
+            win32process.TerminateProcess(child, ExitCode.FAILURE)
+        finally:
+            child.Close()
+
+    command = [binary, "exec", "-f", write_config(case_dir), "--", python]
+    run_parent(command, environment, case_dir, "kill before ready", 1, kill_the_waiting_child)
+
+    pid = killed.get("pid")
+    text = own_log_text(case_dir, pid) if pid else None
+    kept = text is not None and DEBUGGER_WAIT_EVENT in text
+    print(f"  killed PowerShell pid {pid} while its layer waited; its log file: "
+          f"{'none' if text is None else f'{len(text)} B'}")
+    checks = {"pre-ready line kept in own log file after the kill": outcome(kept)}
+    print_checks(checks)
+    return kept
 
 
 def main():
@@ -340,6 +469,16 @@ def main():
     parser.add_argument(
         "--python", type=Path,
         help="Python for parent.py (default: the interpreter running this script)",
+    )
+    parser.add_argument(
+        "--shared-folder", action="store_true",
+        help="also run two trace sessions at once with one MIRRORD_LAYER_LOG_PATH, and check that "
+        "each shows only its own children's layer lines",
+    )
+    parser.add_argument(
+        "--kill-before-ready", action="store_true",
+        help="also kill a PowerShell child while its layer waits for a debugger, and check that "
+        "its log file keeps what the layer wrote so far",
     )
     args = parser.parse_args()
     binary = args.binary.resolve()
@@ -364,6 +503,10 @@ def main():
         )
         for log_value in args.logs or ["mirrord=trace", "none"]
     ]
+    if args.shared_folder:
+        passed.append(run_shared_folder_case(binary, version, args.runs, python, output_dir))
+    if args.kill_before_ready:
+        passed.append(run_kill_before_ready_case(binary, version, python, output_dir))
     print(f"summary: {sum(passed)}/{len(passed)} cases pass every check")
     return ExitCode.SUCCESS if all(passed) else ExitCode.FAILURE
 

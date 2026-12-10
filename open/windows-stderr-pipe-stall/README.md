@@ -46,6 +46,10 @@ Other options:
 ```powershell
 # Other MIRRORD_LOG values ('none' leaves it unset), more runs, output elsewhere
 uv run --script run.py <path\to\mirrord.exe> --log mirrord=debug --log none --runs 5 --output-dir <folder>
+
+# Also the checks a fixed build adds: two sessions sharing one log folder, and a child killed
+# before its layer is ready (see "What a fixed build changes")
+uv run --script run.py <path\to\mirrord.exe> --shared-folder --kill-before-ready
 ```
 
 - **Time:** a case with the stall takes ~30 s per run, so ~2 min for the defaults. A case without it takes seconds.
@@ -261,7 +265,7 @@ mirrord(5192)
 
 ## What a fixed build changes
 
-A fixed build never writes to the app's stdio from the layer: layer lines go to the layer's log file, and the CLI shows them. Pass means all five below.
+A fixed build never writes to the app's stdio from the layer: layer lines go to the layer's log file, and the CLI shows them. Pass means all six below.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="layer-output-after-fix.dark.png">
@@ -273,16 +277,17 @@ A fixed build never writes to the app's stdio from the layer: layer lines go to 
 | 1 | **No stall:** every `Popen()` under 10 s, with `MIRRORD_LOG=mirrord=trace` too. | **Checked** (`no stall`) |
 | 2 | **App output untouched:** each child's stdout and stderr are byte-identical to the run without mirrord (`ok\r\n`, and 0 B). | **Checked** (`app output identical to no mirrord`) |
 | 3 | **Nothing lost:** the layer's first `DllMain` line (`layer loading`) is in that child's own log file. A build that silently stopped logging would pass 1 and 2 and fail this. | **Checked** (`pre-ready event in own log file`); the file is matched by pid in its name or text, searched recursively under the case folder |
-| 4 | **A child killed before the layer is ready keeps its log lines** in its file. | Described only: a fixed build doesn't stall, so there's no window to kill it in from outside. It needs a debugger break in the layer's startup, or a test hook in the build. |
-| 5 | **Two sessions sharing one log folder** (the same `MIRRORD_LAYER_LOG_PATH`) **each show only their own lines.** | Described only: the CLI-side display of layer lines doesn't exist in any release, so there's no output format to check yet. Once it does: start two `mirrord exec` sessions at once with one shared `MIRRORD_LAYER_LOG_PATH`, and check that neither CLI's output names the other session's PIDs. |
+| 4 | **The user still sees the layer's lines:** with `MIRRORD_LOG` set, mirrord's own output shows each child's layer lines, tagged `<time> <process>[<pid>]`. | **Checked** in cases with `MIRRORD_LOG` set (`layer lines shown by mirrord`): at least one line per child in `console.txt` |
+| 5 | **A child killed before the layer is ready keeps its log lines** in its file. | **Checked** with `--kill-before-ready`: `MIRRORD_LAYER_WAIT_FOR_DEBUGGER=powershell` holds PowerShell's layer in its startup, the script kills it there, and checks that its log file holds the layer's "waiting for debugger" line |
+| 6 | **Two sessions sharing one log folder** (the same `MIRRORD_LAYER_LOG_PATH`) **each show only their own lines.** | **Checked** with `--shared-folder`: two trace sessions at once, one log folder; each `console.txt` shows its own children's lines and none of the other session's |
 
-With a fixed build, both default cases should end like this (expected, not yet seen):
+With a fixed build, every case should end with all its checks passing, like this:
 
 ```text
   verdict: <version> MIRRORD_LOG=mirrord=trace: stall: no, Popen max <well under 1000> ms, stderr max 0 B, mirrord exit=0
-  checks: no stall: pass; app output identical to no mirrord (3/3): pass; pre-ready event in own log file (3/3): pass
+  checks: no stall: pass; app output identical to no mirrord (3/3): pass; pre-ready event in own log file (3/3): pass; layer lines shown by mirrord (3/3): pass
   ...
-summary: 2/2 cases pass every check
+summary: 4/4 cases pass every check
 ```
 
 …and the "layer failed to initialize" report shouldn't appear.
