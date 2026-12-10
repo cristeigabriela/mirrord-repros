@@ -1,0 +1,21 @@
+# Any pod works as the target; this one just sleeps. Apply it in a namespace you own:
+#   kubectl -n <namespace> apply -f pod.yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: hostname-probe
+spec:
+  # Deletes itself after an hour if you forget it.
+  activeDeadlineSeconds: 3600
+  restartPolicy: Never
+  containers:
+    - name: target
+      image: busybox:1.37
+      command: ["sleep", "3600"]
+      resources:
+        requests:
+          cpu: 10m
+          memory: 16Mi
+        limits:
+          cpu: 100m
+          memory: 64Mi
