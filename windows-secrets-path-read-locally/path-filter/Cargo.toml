@@ -1,0 +1,13 @@
+[package]
+name = "secrets-path-probe"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Standalone: not part of any workspace.
+[workspace]
+
+[dependencies]
+# Same versions as mirrord's Cargo.lock at origin/main.
+regex = "=1.13.1"
+winapi = { version = "=0.3.9", features = ["fileapi"] }

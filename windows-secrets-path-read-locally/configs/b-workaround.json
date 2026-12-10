@@ -1,0 +1,13 @@
+{
+  "operator": false,
+  "target": { "path": "pod/workload-identity-probe", "namespace": "default" },
+  "agent": { "namespace": "default" },
+  "feature": {
+    "fs": {
+      "mode": "localwithoverrides",
+      "read_only": ["^/var/run/secrets/.*"]
+    },
+    "env": { "include": "*" },
+    "magic": { "auto_mount": false }
+  }
+}

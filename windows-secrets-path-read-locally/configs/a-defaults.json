@@ -1,0 +1,9 @@
+{
+  "operator": false,
+  "target": { "path": "pod/workload-identity-probe", "namespace": "default" },
+  "agent": { "namespace": "default" },
+  "feature": {
+    "fs": { "mode": "localwithoverrides" },
+    "env": { "include": "*" }
+  }
+}
