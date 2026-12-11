@@ -20,6 +20,7 @@
 | [`windows-version-info-globalroot/`](open/windows-version-info-globalroot/) | Reading a DLL's version info from another process through its NT path (a fix's mechanism) | Windows | no |
 | [`windows-secrets-path-read-locally/`](open/windows-secrets-path-read-locally/) | The pod's service-account token is read from the laptop | Windows | Part 1 no, Part 2 yes |
 | [`windows-hostname-repeated-remote-reads/`](open/windows-hostname-repeated-remote-reads/) | Every `gethostname()` reads the pod's hostname again | Windows | yes |
+| [`windows-layer-extraction-long-path/`](open/windows-layer-extraction-long-path/) | The CLI can't write its layer when the layer's path is over 260 characters (`main` only) | Windows | no |
 | [`windows-mirrord-dump-unsupported/`](open/windows-mirrord-dump-unsupported/) | `mirrord dump` refuses to run | Windows | no |
 | [`kube-exec-helper-runs/`](open/kube-exec-helper-runs/) | One mirrord session runs the kubeconfig's credential helper 9-12 times | any (run on Windows) | no (fake API server) |
 | [`kube-rs-exec-helper-runs-per-client/`](open/kube-rs-exec-helper-runs-per-client/) | kube-rs runs the credential helper 3 times per client build | any | no |

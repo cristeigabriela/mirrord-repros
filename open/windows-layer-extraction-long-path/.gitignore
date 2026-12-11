@@ -1,0 +1,5 @@
+# run.py's output folder: console output, layer logs and long folders, with local paths.
+cases/
+# mirrord binaries are never committed.
+*.exe
+*.dll
