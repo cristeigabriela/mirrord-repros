@@ -59,9 +59,9 @@ LOG_FILE_TIMEOUT_SECONDS = 20
 CHILD_APPEARS_TIMEOUT_SECONDS = 60
 PARENT_LINE = re.compile(r"parent: run=(\d+) pid=(\d+) popen_ms=(\d+) .*stderr_bytes=(\d+)")
 LOG_TIMESTAMP = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d+")
-# A layer line the CLI shows for a hooked process: its time, then `<process>[<pid>]`. Formatted with
-# the pid; no release prints these.
-RELAYED_LINE = r"^\d{{4}}-\d\d-\d\dT\S+ [A-Za-z0-9_-]+\[{pid}\] "
+# A layer line the CLI shows for a hooked process: `<process>[<pid>]`, then the line as the layer
+# logged it, from its time on. Formatted with the pid; no release prints these.
+RELAYED_LINE = r"^[A-Za-z0-9_-]+\[{pid}\] \d{{4}}-\d\d-\d\dT\S+ "
 VERSION = re.compile(r"\b(\d+\.\d+\.\d+)\b")
 # Only what Windows processes need; no product settings, tokens or proxies from this shell.
 OS_ENVIRONMENT_KEYS = ("SYSTEMROOT", "WINDIR", "PATH", "USERPROFILE", "LOCALAPPDATA", "COMSPEC")
