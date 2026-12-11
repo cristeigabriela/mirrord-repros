@@ -9,8 +9,15 @@ A fake Kubernetes API server (and, for the `-operator` scenarios, a fake mirrord
 process that ran it and sleeps `--delay` seconds, like a real `kubelogin` -> `az` run.
 
 Usage: uv run kube_helper_runs.py <path to mirrord.exe> <scenario> [--delay SECONDS] [--out DIR]
+                                  [--share-kube-credentials]
 Scenarios: exec-oss, exec-operator, intproxy, up-oss, up-operator.
+
+`--share-kube-credentials` turns on mirrord's `experimental.share_kube_credentials`. In the
+`intproxy` scenario it also starts the run the proxy belongs to: a `mirrord exec`, as in
+`exec-operator`, and hands the proxy that run's credential file, as `mirrord exec` does.
 """
+
+import glob
 
 import argparse
 import base64
@@ -313,7 +320,20 @@ def kill_tree(pid):
     subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True)
 
 
-def run(binary, scenario, delay, work):
+def shared_credential_file(work, root, deadline):
+    """The credential file the `mirrord exec` run `root` made under `work`, once it holds a token."""
+    while time.time() < deadline and root.poll() is None:
+        for path in glob.glob(str(work / ".mirrord" / "kube-credentials" / "*" / "credentials.json")):
+            try:
+                if json.loads(Path(path).read_text(encoding="utf-8")).get("credentials"):
+                    return Path(path)
+            except (OSError, ValueError):
+                pass  # Mid-write; read it again.
+        time.sleep(0.1)
+    raise RuntimeError("the `mirrord exec` run never wrote its kube credential file")
+
+
+def run(binary, scenario, delay, work, share):
     tls_dir = work / "tls"
     tls_dir.mkdir(parents=True)
     tls, certificate = make_tls(tls_dir)
@@ -336,6 +356,8 @@ def run(binary, scenario, delay, work):
         }
         if scenario.operator:
             config["operator"] = True
+        if share:
+            config["experimental"] = {"share_kube_credentials": True}
         config_path = work / "mirrord.json"
         config_path.write_text(json.dumps(config), encoding="utf-8")
         env = minimal_env(work)
@@ -348,9 +370,11 @@ def run(binary, scenario, delay, work):
         elif scenario.command == "up":
             up_path = work / "mirrord-up.yaml"
             operator_line = "  operator: true\n" if scenario.operator else ""
+            # `common` takes only a few settings; the rest go in each service's `config_patch`.
+            share_line = "      experimental:\n        share_kube_credentials: true\n" if share else ""
             up_path.write_text(
                 "common:\n  telemetry: false\n" + operator_line
-                + "services:\n  svc:\n    target: none\n    config_patch:\n      startup_retry:\n        max_retries: 0\n"
+                + "services:\n  svc:\n    target: none\n    config_patch:\n      startup_retry:\n        max_retries: 0\n" + share_line
                 + "    run:\n      command: [\"cmd.exe\", \"/c\", \"echo\", \"app ran\"]\n",
                 encoding="utf-8",
             )
@@ -359,6 +383,15 @@ def run(binary, scenario, delay, work):
             # The internal proxy alone, with the environment `mirrord exec` gives it. The fake
             # operator above can't take `exec` far enough to start one.
             argv = [binary, "intproxy"]
+            if share:
+                # The run the proxy belongs to. Its own output goes to files: nothing reads it live.
+                root = subprocess.Popen(
+                    [binary, "exec", "-f", config_path, "--", "cmd.exe", "/c", "echo", "app ran"],
+                    cwd=work, env=env, stdin=subprocess.DEVNULL,
+                    stdout=(work / "root-stdout.txt").open("w"), stderr=(work / "root-stderr.txt").open("w"),
+                )
+                credential_file = shared_credential_file(work, root, time.time() + RUN_TIMEOUT_SECONDS)
+                argv += ["--kube-credentials", str(credential_file)]
             env["MIRRORD_RESOLVED_CONFIG"] = resolved_config(binary, config_path, env)
             env["MIRRORD_AGENT_CONNECT_INFO"] = json.dumps({"Operator": {
                 "id": SESSION_ID, "connect_url": "/intproxy-only", "client_cert": certificate,
@@ -369,14 +402,20 @@ def run(binary, scenario, delay, work):
         process = subprocess.Popen(argv, cwd=work, env=env, stdin=subprocess.DEVNULL,
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                                    encoding="utf-8", errors="replace")
+        # A proxy that shares its run's credential has its client within seconds; it then waits on
+        # the fake operator, like the proxy alone, so it's stopped once its run ends.
+        limit = 20 if share and scenario.command == "intproxy" else RUN_TIMEOUT_SECONDS
         try:
-            stdout, stderr = process.communicate(timeout=RUN_TIMEOUT_SECONDS)
+            stdout, stderr = process.communicate(timeout=limit)
             outcome = f"exit {process.returncode}"
         except subprocess.TimeoutExpired:
             kill_tree(process.pid)
             stdout, stderr = process.communicate()
-            outcome = f"stopped (still running at the {RUN_TIMEOUT_SECONDS} s limit)"
+            outcome = f"stopped (still running at the {limit} s limit)"
         elapsed = time.time() - started
+        if share and scenario.command == "intproxy":
+            kill_tree(root.pid)
+            root.wait()
         server.shutdown()
 
     helpers = [json.loads(line) for line in helper_log.read_text(encoding="utf-8").splitlines()] if helper_log.exists() else []
@@ -437,10 +476,13 @@ def main():
     parser.add_argument("scenario", choices=SCENARIOS)
     parser.add_argument("--delay", type=float, default=2.0, help="seconds each helper run takes (default 2)")
     parser.add_argument("--out", type=Path, default=HERE / "runs", help="where run folders go (default ./runs)")
+    parser.add_argument("--share-kube-credentials", action="store_true",
+                        help="turn on mirrord's experimental.share_kube_credentials")
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
-    work = args.out.resolve() / f"{args.scenario}-{time.strftime('%Y%m%d-%H%M%S')}"
-    report = run(binary, SCENARIOS[args.scenario], args.delay, work)
+    suffix = "-shared" if args.share_kube_credentials else ""
+    work = args.out.resolve() / f"{args.scenario}{suffix}-{time.strftime('%Y%m%d-%H%M%S')}"
+    report = run(binary, SCENARIOS[args.scenario], args.delay, work, args.share_kube_credentials)
     print(summary(report))
     print(f"   details: {work}")
 

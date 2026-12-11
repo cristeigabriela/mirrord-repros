@@ -36,6 +36,8 @@ uv run kube_helper_runs.py .\mirrord.exe exec-operator
 
 `--delay 0.5` makes each helper run take 0.5 s instead of 2 s. Each run writes a folder under `runs/` with `report.json`, the CLI's stdout and stderr, and the helper log.
 
+`--share-kube-credentials` turns on mirrord's `experimental.share_kube_credentials` (fix C below). In the `intproxy` scenario it also starts the run the proxy belongs to, a `mirrord exec` as in `exec-operator`, and hands the proxy that run's credential file, as `mirrord exec` does.
+
 > The `exec` and `up` scenarios end in an error, on purpose. The fake operator accepts the session's websocket but doesn't speak mirrord's protocol, so the CLI gives up after 30 s ("timed out after 30.0s"); without an operator, the fake API has no Jobs API for the agent. By then every helper run before the internal proxy has happened. The `intproxy` scenario covers the proxy's own runs.
 
 ## Binary it was run against
@@ -130,7 +132,19 @@ Planned fixes, by phase, with the session totals this harness would show:
 
 Prompt fixes don't change the counts: the first login happens in the CLI's console before any child starts, and the internal proxy's startup stderr is shown live.
 
-To run against a local build, pass its path instead of the release, for example `uv run kube_helper_runs.py <mirrord checkout>\target\release\mirrord.exe exec-operator` after `cargo xtask build-cli --platform windows`. Under C, the internal proxy's runs only drop inside a full session; the `intproxy` scenario alone has no token to inherit, so it still runs the real helper once.
+To run against a local build, pass its path instead of the release, for example `uv run kube_helper_runs.py <mirrord checkout>\bazel-bin\mirrord\cli\standalone\mirrord.exe exec-operator` after `bazel build //mirrord/cli:cli_standalone`.
+
+With C (`--share-kube-credentials`), on a build of [metalbear-co/mirrord#5511](https://github.com/metalbear-co/mirrord/pull/5511) (seen, Windows 11, 2 s helper):
+
+| Scenario | Helper runs | Where |
+|---|---:|---|
+| `exec-operator` | 1 | the CLI |
+| `exec-oss` | 1 | the CLI |
+| `intproxy` | 1 | the `mirrord exec` it belongs to; 0 in the proxy, which still reached the fake operator with the token |
+| `up-operator` | 1 | the `up` parent; 0 in the service's `mirrord exec`, which still reached the fake operator with the token |
+| `up-oss` | 1 | the `up` parent |
+
+Each printed the sign-in line once.
 
 ## How it works
 
